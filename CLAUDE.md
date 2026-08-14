@@ -262,17 +262,174 @@ game and keep a self-grown wheat feed supply flowing. Fertilizer is never used
   game → ~50% mid/late). Clustering alone recovered a few points of ACT%;
   combined with global task assignment (above), scores went from the
   $34K–44K range up to consistently $40K–53K against every baseline tested.
+- **Hire floor stays money-tiered, NOT forced to a minimum of 2**: tried
+  forcing `target_hand_count()` to never drop below 2 hands, reasoning that
+  hire cost is fib-scaled and resets daily (first two hires of any day cost
+  ~$1 each) so extra labor looked free. A/B'd same-seed against all 6
+  baselines: every single one came out worse (6-16%). Root cause traced
+  day-by-day: it's not idleness (MOVE/ACT/PASS barely moved) or shed
+  overflow (shed never got near its 100 cap) — it's a cascading cash-flow
+  delay. The extra unit's presence during the tight-cash days-2-9 stretch
+  subtly slowed how fast money crossed the `CASH_RESERVE` gate that unlocks
+  the next animal purchase; a one/two-day delay there compounds for the rest
+  of the season (cared sheep/cow nets ~$235-264/day), producing a visibly
+  smaller herd (10 vs 9 structures by day 14, 16 vs 12 by day 24) and a
+  widening final gap. Labor isn't the early bottleneck, cash-reserve timing
+  is — reverted to the original tiers (0/1/2/3/4/5 at $50/$800/$2000/$4000/
+  $7000).
+- **Melon-priority watering rescue**: audited whether crops die/go
+  unharvested (per-planting lifecycle tracker, not just end-of-game
+  snapshot) and found a real problem — melon was dying before harvest ~60%
+  of the time (wheat ~18%), because melon needs watering every single day
+  for its full 10-13 day window (`first_yield_day=10, max_yield_day=12`,
+  the longest exposure of any crop) and `crop_candidate_tiles`/
+  `global_assign` was pure nearest-distance with no urgency signal, so an
+  at-risk melon (already missed one watering, dies tonight if missed again)
+  competed evenly with routine weeds/harvest/new-planting. Fixed with a
+  staged priority in `crop_batch_actions` (mirrors the ranch side's unfed-
+  animal urgency stage): globally assign at-risk tiles first, ahead of
+  everything else. Melon death rate dropped to ~30%. Deliberately
+  MELON-ONLY, not all crops — A/B'd both: extending the same urgency to
+  wheat/carrot was a net *loss* (6/6 opponents worse, up to -6.8%) despite
+  also cutting their death rate, because wheat's total rescue value (~$87)
+  rarely justifies pulling a unit off higher-value work and its exposure
+  window is short (2-4 days) anyway. Melon-only was a clear win (5/6
+  opponents better, up to +14%, one roughly flat).
+- **Melon in-flight cap: tried, reverted.** With the priority fix alone,
+  concurrently-growing melon count was observed running unbounded to 30+ at
+  once, with only 1-3 crop-capable units able to visit that many tiles a
+  day — seemed like planting fewer melons (capping `growing_melon_count()`,
+  falling back to wheat once over the cap) should reduce loss further on
+  top of the priority fix. A/B'd caps of 4/6/10 vs. uncapped, 5 seeds × 6
+  opponents: tighter caps (4, 6) were clearly and consistently worse, and
+  even the loosest cap (10) was never a clear win over uncapped — at best a
+  wash. Reason: melon's raw value is high enough that even a ~30-40% death
+  rate still nets a better expected return per crop-unit-turn (~60-70% ×
+  $1420 ≈ $850-990 expected) than the guaranteed-but-tiny wheat payout
+  (~$85) a cap forces units into instead. The lever that actually helps is
+  cutting the death *rate* (the priority fix above), not cutting planting
+  *volume* — don't reintroduce a volume cap without new A/B evidence.
+- **Four more ambition-increasing ideas tried, all reverted**: bigger herd
+  target (10+10 instead of 6+6), unlocking the 4th land quadrant, adding
+  GOOSE/COOP as a supplementary income stream, and reprioritizing CARROT
+  over WHEAT (carrot nets more $/day, ~$27 vs ~$22). A/B'd all four
+  independently against baseline, 5-6 seeds × 6 opponents: every single one
+  lost, on every single opponent, no exceptions (-2% to -17%). Four
+  mechanically unrelated changes losing this consistently pointed at a
+  common cause rather than four coincidences.
+- **`CASH_RESERVE` swept 0-900, dropped from 500 to 200 — real, validated
+  win (+3% to +8% across all 6 opponents).** The four-ideas-losing result
+  above, plus the earlier hand-floor and melon-cap findings, all traced back
+  to the same mechanism: anything that delays crossing the cash-reserve
+  threshold for the next animal purchase costs far more (compounding
+  ~$235-264/day per cared sheep/cow) than whatever it was spent on. That
+  reframed `CASH_RESERVE` itself as suspect — it was chosen by analogy
+  early in the session, never actually tuned. Swept it 0-900: every value
+  0-200 gave bit-for-bit identical results (never actually bound in that
+  range against tested opponents/seeds), 300+ started costing real money.
+  500 was pure friction with no offsetting benefit. Landed on 200 (small
+  margin over the literal minimum, no stronger basis than that). Also swept
+  `SEED_RESERVE` 0-300 under the new CASH_RESERVE=200 as a control — unlike
+  CASH_RESERVE this one is NOT free friction: 0 is a disaster (-35 to -40%,
+  the exact reinvest-every-dollar-into-seeds spiral it was added to
+  prevent), and the original value of 150 was already the best or
+  tied-best across every opponent tested. Left it unchanged. Lesson: when
+  several independent "improvements" all fail the same way, check whether a
+  shared constraint is the actual bottleneck before concluding the
+  strategy is near-optimal — it may just be over-tuned on one dial.
+- **Soft watering-risk tie-breaker: tried, reverted.** The melon urgent-water
+  stage is a hard preemption (always go there first, any distance). Tried a
+  gentler version for the *general* candidate pool instead: give at-risk
+  tiles (any crop, `consecutive_unwatered >= 1`) a small score bonus in
+  `global_assign` so they only win among comparably-close candidates,
+  rather than forcing a detour — reasoning that the earlier all-crops-urgent
+  failure was specifically about hard preemption's detour cost, and a soft
+  nudge might dodge that. A/B'd bonus values 2/4/6/10 vs. no bonus, 5 seeds
+  × 6 opponents: every bonus value lost, on every opponent, no exceptions
+  (even bonus=2, the gentlest nudge tested). So it's not just detour cost —
+  pure nearest-distance routing for wheat/carrot is already at a real local
+  optimum, and biasing it *at all* toward already-at-risk tiles costs more
+  than it saves. Reverted (including the now-unused `priority`/
+  `priority_bonus` params added to `global_assign` for this test).
+- **Value/maturity-weighted watering priority: tried, reverted.** Different
+  signal than the two above (not "already missed a day," but "this crop is
+  worth more" — weighted by crop value, MELON≫CARROT>WHEAT, scaled up by how
+  close to harvest it already is, 30%-100% of the weight as age goes from 0
+  to `first_yield_day`). Reasoning: even absent any risk of dying, routing a
+  unit to water a nearly-mature melon over a freshly-planted wheat seems
+  strictly better use of a turn. A/B'd bonus scale 0.5x/1x/2x vs. no bonus
+  (`bench.py`), 5 seeds × 6 opponents: every scale lost, on every opponent,
+  no exceptions. Same conclusion as the risk-based bonus: pure
+  nearest-distance routing in the general candidate pool is already at a
+  real optimum, and this game's tight turn economy apparently punishes
+  *any* detour-inducing bias more than the value of visiting a "better"
+  tile first is worth. Reverted (scratch-only, `agent.py` untouched).
+  Combined with the two priors above, this closes out value/urgency-based
+  routing bias as a productive direction absent a fundamentally different
+  mechanism (e.g. real multi-turn route planning, not per-turn bias).
+- **Batching same-turn purchase deficits: tried, reverted.** `choose_animal_
+  purchase`/`choose_seed_purchase` each request only one item per turn (loop
+  `return`s on the first deficit found), so e.g. day 0's simultaneous SHEEP+
+  COW deficit gets split across two turns even though animal/seed prices are
+  flat (no cost penalty to buying both at once). Looked like free money left
+  on the table -- resequencing already-planned spend earlier, not spending
+  more. A/B'd two batched versions (clear one extra unit per species/crop
+  per turn, and clear the full deficit in one turn) vs. baseline, 6 seeds ×
+  6 opponents: both lost, on every opponent, no exceptions. Root cause
+  (confirmed by tracing hand-count through day 0): `target_hand_count()` is
+  tiered on *current* money and re-evaluated every turn, so the one-per-turn
+  purchase throttle was accidentally also keeping money in a higher hire
+  tier for several extra turns -- exactly the window needed to land the 3rd
+  hire. Batching ~$1,011 into turn 0 crashes money past the $2000 tier
+  boundary a turn early and the 3rd hire never lands: baseline reaches 3
+  hands on day 0 and holds it; batched version stalls at 2 for the entire
+  rest of the day. So purchase timing isn't actually free here -- it
+  interacts with a second, independent money-tiered gate (hiring), not just
+  `CASH_RESERVE`. One fewer hand for a whole day outweighs getting a sheep
+  purchased 1-2 turns sooner. Reverted (scratch-only, `agent.py` untouched).
+- **Day-0 aggressive burst buy, emulating an observed top-leaderboard
+  opening (2 cow, 2 sheep, 5 wheat product, 12 melon seed, 7 wheat seed, 3
+  hires, all turn 1): tried, reverted -- conclusively worse even after
+  fixing the two bugs it exposed.** Naive graft onto our agent lost badly
+  (-13% to -27%, worst result of the day) via a real death spiral: money
+  crashed to ~$7, freezing `target_hand_count` at 0 hands for over a week
+  (hands reset daily), leaving only the solo farmer to service 12 melons
+  *and* the newly-placed animals -- which then starved and escaped by day 3,
+  a total loss on top of the 2nd cow/sheep sitting permanently unplaced
+  (`structure_build_needed` only builds for the day-gated `animal_targets`,
+  not actual owned count). Fixed both: `structure_build_needed` now builds
+  for `max(target, owned)`, and added a hire floor so cash crashing to
+  near-zero doesn't zero out labor (hiring is cheap enough the engine's own
+  affordability check is the real limiter, no need for our own money-gate
+  to also collapse to 0). With both fixes, the death spiral is gone (no more
+  escaped animals, money recovers by day 4) -- but the result is *still*
+  ~19% worse than baseline, on every opponent, no exceptions. So this isn't
+  two bugs away from working; the gap barely moved once the obvious failure
+  modes were patched. Conclusion: the observed order list is probably one
+  visible piece of a comprehensively different agent (movement/task-
+  assignment system that can actually service that much simultaneous work,
+  different sell cadence, etc.), not something graftable onto this
+  architecture by matching purchase numbers alone. Stopped pursuing this
+  avenue rather than keep patching deeper issues. Reverted (scratch-only,
+  `agent.py` untouched).
 
-### Benchmark (as of last run, full 720-step season, 4 seeds each)
+### Dev tools
+- `bench.py`: benchmark harness, replaces the one-off A/B snippets that got
+  hand-rewritten throughout this session. `python bench.py agent.py` runs
+  the full opponent suite; `python bench.py a.py:base b.py:variant --seeds N`
+  A/B's multiple agent files with a summary table; `--steps 96 --seeds 2` for
+  a quick smoke test. See its docstring for full usage.
+
+### Benchmark (as of last run, full 720-step season, 6 seeds each)
 | Opponent | agent.py | opponent |
 |---|---|---|
-| random | $47K–50K | $0 |
-| starter | $40K–51K | ~$3.5K |
-| pass | $40K–53K | $3K |
-| carrot_agent | $42K–49K | $3.9K–4.8K |
-| melon_agent | $34K–42K | $14K–14.5K |
-| rancher_agent | $47K–52K | $7.3K–8.4K |
-| self-play | $31K–41K | (symmetric) |
+| random | $50K–56K | $0 |
+| starter | $49K–56K | ~$3.5K |
+| pass | $50K–57K | $3K |
+| carrot_agent | $50K–59K | $3.9K–4.8K |
+| melon_agent | $43K–52K | $14K–14.5K |
+| rancher_agent | $48K–56K | $7.3K–8.4K |
+| self-play | $31K–41K (stale, pre-melon-fix) | (symmetric) |
 
 Known top submission reportedly scores ~$138K — well above where we are, likely
 via an even larger/tighter-managed herd operation rather than a different core

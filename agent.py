@@ -48,8 +48,20 @@ SELL_RULES = {
     "FERTILIZER": {"min_frac": 0.50, "batch": 20, "min_qty": 5},
 }
 LAND_PRICES = [1000, 2000, 4000]
-CASH_RESERVE = 500   # never spend on capital (land/animals) below this cushion
+CASH_RESERVE = 200   # never spend on capital (land/animals) below this cushion
+# Swept 0-900: every value from 0-200 gave bit-for-bit identical results
+# (the reserve never actually bound below there against the opponents/seeds
+# tested), while 300+ started costing real money by delaying animal
+# purchases -- 500 was pure friction with no offsetting benefit. Picked 200
+# for a small margin over 0 rather than the literal minimum, on no stronger
+# basis than "why not," since 0-200 were indistinguishable in testing.
 SEED_RESERVE = 150   # never buy a seed below this cushion (seeds are a multi-day bet)
+# Swept 0-300 too: unlike CASH_RESERVE this one is NOT free friction -- 0 is
+# a disaster (-35 to -40%, the exact reinvest-every-dollar-into-seeds death
+# spiral this constant was added to prevent) and 150 was the best or
+# tied-best value across every opponent tested, clearly better than both
+# lower (50, 100) and higher (200, 300) values. Already at a real optimum;
+# leave it alone.
 
 # Town shops (see engine SHOPS table). Each unlocked instance drains its listed
 # products from the *shared* market inventory every few turns, which pushes
@@ -213,21 +225,58 @@ def crop_batch_actions(unit_items, board, day, seeds_left, chosen_crop, reserved
         else:
             remaining.append((idx, pos))
 
-    if remaining:
-        candidates = crop_candidate_tiles(board, day, chosen_crop)
-        candidates_by_unit = {
-            idx: {"pos": pos, "targets": [c for c in candidates if c != pos]}
-            for idx, pos in remaining
-        }
-        assigned = global_assign(candidates_by_unit, reserved)
-        for idx, pos in remaining:
-            target = assigned.get(idx)
-            if target:
-                reserved.add(target)
-                move = step_toward(pos, target)
-                actions[idx] = [move] if move else ["PASS"]
-            else:
-                actions[idx] = ["PASS"]
+    if not remaining:
+        return actions
+
+    # Stage: a MELON that already missed a watering today dies tonight if
+    # missed again, wasting the $80 seed and up to 10-13 days of prior
+    # watering it took to get this far -- melon has by far the longest daily-
+    # watering exposure window of any crop, and was empirically where most
+    # crop losses happened (death-before-harvest rate was ~60% before this
+    # fix). Globally assign these ahead of routine weeds/harvest/new-
+    # planting, same priority fix as the ranch side's unfed-animal stage --
+    # otherwise a purely nearest-distance assignment can leave an at-risk
+    # tile unvisited while units service closer but less valuable work.
+    # Deliberately MELON-only, not all crops: A/B'd both -- extending this
+    # same urgency treatment to wheat/carrot was a net loss (6/6 opponents
+    # worse, up to -6.8%) despite also cutting their (much smaller) death
+    # rate, because wheat's total rescue value (~$87) rarely justifies
+    # pulling a unit off higher-value work, and its exposure window is short
+    # (2-4 days) anyway. Restricting to melon alone was a clear win instead
+    # (5/6 opponents better, up to +14%, one roughly flat).
+    urgent_tiles = [
+        (x, y) for y, row in enumerate(board) for x, t in enumerate(row)
+        if is_plant(t) and t.get("crop") == "MELON"
+        and not t.get("watered_today", False) and t.get("consecutive_unwatered", 0) >= 1
+    ]
+    if urgent_tiles:
+        assigned = global_assign(
+            {idx: {"pos": pos, "targets": [t for t in urgent_tiles if t != pos]} for idx, pos in remaining},
+            reserved,
+        )
+        for idx, target in assigned.items():
+            reserved.add(target)
+            pos = next(p for i, p in remaining if i == idx)
+            move = step_toward(pos, target)
+            actions[idx] = [move] if move else ["PASS"]
+        remaining = [(idx, pos) for idx, pos in remaining if idx not in assigned]
+    if not remaining:
+        return actions
+
+    candidates = crop_candidate_tiles(board, day, chosen_crop)
+    candidates_by_unit = {
+        idx: {"pos": pos, "targets": [c for c in candidates if c != pos]}
+        for idx, pos in remaining
+    }
+    assigned = global_assign(candidates_by_unit, reserved)
+    for idx, pos in remaining:
+        target = assigned.get(idx)
+        if target:
+            reserved.add(target)
+            move = step_toward(pos, target)
+            actions[idx] = [move] if move else ["PASS"]
+        else:
+            actions[idx] = ["PASS"]
     return actions
 
 
@@ -252,6 +301,18 @@ def choose_seed_purchase(seeds, money, day, feed_need):
     # every incoming dollar gets reinvested into more seeds immediately and
     # the farm never accumulates working capital (verified empirically --
     # it loses to a naive single-tile melon strategy that paces itself).
+    #
+    # Tried also capping total concurrently-growing (unharvested) melon
+    # tiles, reasoning that with only 1-3 crop units able to visit ~30
+    # simultaneous melons a day, some are guaranteed to be missed regardless
+    # of prioritization. Empirically backfires: A/B'd caps of 4/6/10 against
+    # uncapped, all 6 opponents -- tighter caps (4, 6) were clearly worse,
+    # and even the loosest (10) was never a clear win over uncapped. Melon's
+    # raw value is high enough that even a ~30-40% death rate still nets a
+    # better expected return per crop-unit-turn than the guaranteed-but-tiny
+    # wheat payout a cap forces units into instead. The lever that actually
+    # helped was cutting the death rate (the watering-priority fix above),
+    # not cutting volume.
     wheat_buffer = feed_need * 4 + 6
     targets = seed_targets(day, wheat_buffer)
     for crop in ["WHEAT", "MELON", "CARROT"]:
@@ -548,6 +609,20 @@ def choose_animal_purchase(board, private, targets, money, day):
 # -----------------------------
 
 def target_hand_count(money):
+    # Tried forcing a floor of 2 hands even through the tight-cash early
+    # game (hire cost is fib-scaled and resets daily, so an extra hand only
+    # costs ~$1-2/day -- looked like free labor). Empirically it's a net
+    # loss: A/B'd same-seed against 6 opponents, every single one came out
+    # 6-16% worse. Root cause traced day-by-day -- it's not idleness (MOVE/
+    # ACT/PASS ratios barely move) or shed overflow (shed never gets close
+    # to cap). It's a cascading cash-flow delay: the extra unit's presence
+    # during the days-2-9 tight-cash stretch subtly slows how fast money
+    # crosses the CASH_RESERVE gate that unlocks the next animal purchase.
+    # A one/two-day delay there compounds for the rest of the season (cared
+    # sheep/cow nets ~$235-264/day), producing a visibly smaller herd by
+    # day 14 and a widening gap by day 24. Labor isn't the early bottleneck
+    # here, cash-reserve timing is -- so scale hands with money, don't force
+    # them ahead of it.
     if money < 50:
         return 0
     if money < 800:
